@@ -96,6 +96,15 @@ export function renderSettings(view) {
       </span>
     </button>
 
+    <div class="section-label">App</div>
+    <button class="list-row" data-refresh>
+      <span class="lr-main">
+        <span class="lr-title">Force update</span>
+        <span class="lr-sub">Redownload the app files · your log is untouched</span>
+      </span>
+      <span class="chev">${icon('chev')}</span>
+    </button>
+
     <div class="pad tiny muted center" style="padding:26px 26px 30px;line-height:1.6">
       PPL Tracker · all data stays on this device.<br>
       Add to Home Screen for the full-screen app.<br>
@@ -152,6 +161,40 @@ export function renderSettings(view) {
       }
     });
     file.value = '';
+  });
+
+  /* The escape hatch for a stale install. An offline cache that has somehow
+     got hold of the wrong files will otherwise serve them indefinitely, and
+     from inside the app that is indistinguishable from the update never having
+     shipped. This throws the cached files away and fetches them again.
+
+     It deliberately touches nothing in localStorage: the training log is not
+     what went wrong, and losing it to fix a caching problem would be a far
+     worse outcome than the problem. */
+  view.querySelector('[data-refresh]').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const ok = await confirmSheet({
+      title: 'Force update?',
+      message: 'Throws away the stored copy of the app and downloads it again. ' +
+               'Your sessions, workouts and settings are not touched.',
+      confirmLabel: 'Force update'
+    });
+    if (!ok) return;
+
+    await withBusy(btn, 'Updating…', async () => {
+      saveNow();                       // never lose an edit to a reload
+      try {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      } catch (err) { /* nothing registered here, which is fine */ }
+      try {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      } catch (err) { /* no cache storage here, also fine */ }
+    });
+
+    // A URL it has never seen, so nothing can answer from a cache on the way out.
+    location.replace(`${location.pathname}?u=${Date.now()}#/settings`);
   });
 
   view.querySelector('[data-reset]').addEventListener('click', async () => {

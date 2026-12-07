@@ -49,8 +49,13 @@ by comparing `sw.js` byte for byte, so if that file doesn't change, an installed
 PWA never detects an update at all — it keeps serving the old cached JS and the
 change looks like it never shipped.
 
-On the phone, reopen the app once after the deploy (the first open may still paint
-the cached copy while the new worker installs) and check the build stamp in Settings.
+On the phone, reopen the app once after the deploy and check the build stamp in
+Settings. If it ever looks stuck on an old build, **Settings -> Force update** throws
+away the cached app files and downloads them again; it does not touch your log.
+
+`node tools/sw_test.mjs` runs the service-worker regression tests (no browser, no
+dependencies). Run it after touching `sw.js` — that file can fail silently and
+permanently, which is why it has tests and the rest of the app does not.
 
 ## Layout
 
@@ -77,6 +82,7 @@ tools/
   serve.py            no-cache dev server
   make_icons.py       generates the PWA icons (stdlib only)
   release.py          stamps BUILD + bumps the shell cache, then builds
+  sw_test.mjs         service-worker regression tests (node tools/sw_test.mjs)
   build_single.py     inlines everything into dist/ as one file
 ```
 

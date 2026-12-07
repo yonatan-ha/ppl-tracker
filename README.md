@@ -34,6 +34,24 @@ python tools/serve.py 8643
 Then open <http://localhost:8643>. (`tools/serve.py` sends no-cache headers so edits
 show up immediately; any static server works.)
 
+## Shipping
+
+GitHub Pages serves `master`, so a push is the deploy. Stamp the release first:
+
+```
+python tools/release.py "what shipped"
+```
+
+That bumps two things that have to move together. `BUILD` in `js/store.js` is
+shown in Settings, so "I don't see the change" can be answered by looking. `CACHE`
+in `sw.js` matters more than it looks: the browser decides a service worker is new
+by comparing `sw.js` byte for byte, so if that file doesn't change, an installed
+PWA never detects an update at all — it keeps serving the old cached JS and the
+change looks like it never shipped.
+
+On the phone, reopen the app once after the deploy (the first open may still paint
+the cached copy while the new worker installs) and check the build stamp in Settings.
+
 ## Layout
 
 ```
@@ -58,6 +76,7 @@ js/
 tools/
   serve.py            no-cache dev server
   make_icons.py       generates the PWA icons (stdlib only)
+  release.py          stamps BUILD + bumps the shell cache, then builds
   build_single.py     inlines everything into dist/ as one file
 ```
 

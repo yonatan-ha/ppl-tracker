@@ -42,8 +42,8 @@ export function renderSettings(view) {
     </button>
     <button class="list-row" data-cables>
       <span class="lr-main">
-        <span class="lr-title">Cables</span>
-        <span class="lr-sub">${uncal ? `${uncal} station${uncal === 1 ? '' : 's'} to calibrate` : 'All stations calibrated'}</span>
+        <span class="lr-title">Stations</span>
+        <span class="lr-sub">${uncal ? `${uncal} to calibrate` : 'All calibrated'} · cables, machines, variants</span>
       </span>
       <span class="chev">${icon('chev')}</span>
     </button>

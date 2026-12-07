@@ -7,11 +7,11 @@ import {
 } from './storage.js';
 
 const STORAGE_KEY = 'ppl.v1';
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 /* Shown in Settings. Bumped on every ship so "I don't see it" can be answered
    by looking, instead of guessing whether a device is running old code. */
-export const BUILD = '2026-09-09 · repeat toggle 2';
+export const BUILD = '2026-12-07 · station groups';
 
 /* Every type is a workout in its own right. MAIN_TYPES are the lifting days
    that count toward the weekly target; abs and cardio stand on their own. */
@@ -43,6 +43,7 @@ function blankState() {
     sessions: [],
     templates: [],
     exerciseLibrary: SEED_EXERCISES.map((e) => ({ name: e.name, type: e.type })),
+    machineGroups: seedGroups(),
     machines: SEED_MACHINES.map((m) => ({ id: uid(), ...m })),
     stackExercises: seedStack(),
     draft: null
@@ -141,24 +142,44 @@ function migrate(data) {
       .filter((x) => x && typeof x === 'object' && Array.isArray(x.match))
       .filter((x) => !seeds.some((s) => s.name === x.name));
     out.stackExercises = seeds.concat(kept);
+    adoptLoggedNames(out, out.stackExercises);   // call them what you call them
+  }
 
-    // Every exercise name this log has seen, weighted by how much it counts as
-    // evidence of what you call things.
-    const seen = new Map();
-    const note = (n, weight) => {
-      const k = String(n || '').trim();
-      if (k) seen.set(k, (seen.get(k) || 0) + weight);
-    };
-    for (const s of out.sessions || []) for (const x of s.exercises || []) note(x.name, 3);
-    for (const t of out.templates || []) for (const x of t.exercises || []) note(x.name, 2);
+  // v6 -> v7: stations come in families. The cables were one flat list, so
+  // every exercise that asked anything was offered every cable — fine while
+  // cables were all there was. Preacher curl has two machines of its own, and
+  // the incline press is dumbbells or the machine, so a station now belongs to
+  // a group and an exercise is only ever offered its own group's.
+  if ((data.version || 1) < 7) {
+    out.machineGroups = mergeGroups(out.machineGroups);
 
-    for (const entry of out.stackExercises) {
-      let best = null, bestScore = 0;
-      for (const [name, score] of seen) {
-        if (score > bestScore && matchesGroups(name, entry.match)) { best = name; bestScore = score; }
-      }
-      if (best) entry.name = best;          // call it what you call it
+    // Everything already saved was a cable — that was the only kind there was.
+    out.machines = (out.machines || []).map((m) => ({ ...m, group: m.group || DEFAULT_GROUP }));
+    out.stackExercises = (out.stackExercises || []).map((e) => (
+      typeof e === 'string'
+        ? { group: DEFAULT_GROUP, name: e, match: groupsFromName(e) }
+        : { ...e, group: e.group || DEFAULT_GROUP }));
+
+    // Bind the new families' exercises. An exercise already bound to the cables
+    // by wording moves to the family it belongs to rather than being duplicated.
+    const fresh = [];
+    for (const seed of SEED_STACK_EXERCISES) {
+      if (seed.group === DEFAULT_GROUP) continue;
+      const i = out.stackExercises.findIndex((e) => entryMatches(e, seed.name));
+      if (i >= 0) { out.stackExercises[i].group = seed.group; continue; }
+      const entry = { group: seed.group, name: seed.name, match: seed.match.map((g) => [...g]) };
+      out.stackExercises.push(entry);
+      fresh.push(entry);
     }
+    adoptLoggedNames(out, fresh);
+
+    for (const seed of SEED_MACHINES) {
+      if (seed.group === DEFAULT_GROUP) continue;
+      if (out.machines.some((m) => (m.group || DEFAULT_GROUP) === seed.group && m.name === seed.name)) continue;
+      out.machines.push({ id: uid(), ...seed });
+    }
+
+    stampHistoricStations(out);
   }
 
   out.version = SCHEMA_VERSION;
@@ -194,6 +215,68 @@ function collapseAbVariants(templates) {
     }
   }
   return out;
+}
+
+/* Rename bindings to whatever the log actually calls each movement. The same
+   lift gets written a dozen ways, and making someone retype the app's spelling
+   to get a feature is a bad trade — so read back what they have written and
+   adopt it. Weighted: a logged session is better evidence than a template. */
+function adoptLoggedNames(data, entries) {
+  if (!entries || !entries.length) return;
+
+  const seen = new Map();
+  const note = (n, weight) => {
+    const k = String(n || '').trim();
+    if (k) seen.set(k, (seen.get(k) || 0) + weight);
+  };
+  for (const s of data.sessions || []) for (const x of s.exercises || []) note(x.name, 3);
+  for (const t of data.templates || []) for (const x of t.exercises || []) note(x.name, 2);
+
+  for (const entry of entries) {
+    if (!entry || !Array.isArray(entry.match)) continue;
+    let best = null, bestScore = 0;
+    for (const [name, score] of seen) {
+      if (score > bestScore && matchesGroups(name, entry.match)) { best = name; bestScore = score; }
+    }
+    if (best) entry.name = best;
+  }
+}
+
+/* Say which station the already-logged sets of a newly grouped exercise were
+   done on. Months of preacher curls were all on the kilogram machine and every
+   incline press was with dumbbells, so recording that is simply true — whereas
+   leaving them blank would show no station at all on every past session.
+
+   Only ever fills a blank, and only for the families added here: the cables
+   deliberately left their own history untagged, because back then nobody had
+   written down which stack anything was on. */
+function stampHistoricStations(data) {
+  const refOf = new Map();
+  for (const m of data.machines || []) {
+    const g = m.group || DEFAULT_GROUP;
+    if (m.reference && !refOf.has(g)) refOf.set(g, m.id);
+  }
+
+  const bindings = (data.stackExercises || []).filter((e) => (e.group || DEFAULT_GROUP) !== DEFAULT_GROUP);
+  if (!bindings.length) return;
+
+  const stationFor = (name) => {
+    for (const e of bindings) {
+      if (entryMatches(e, name)) return refOf.get(e.group || DEFAULT_GROUP) || null;
+    }
+    return null;
+  };
+
+  const lists = (data.sessions || []).map((s) => s.exercises || []);
+  if (data.draft) lists.push(data.draft.exercises || []);
+
+  for (const exercises of lists) {
+    for (const ex of exercises) {
+      if (!ex || ex.machineId) continue;
+      const id = stationFor(ex.name);
+      if (id) ex.machineId = id;
+    }
+  }
 }
 
 /* Set when saved data existed but could not be read or migrated. While this is
@@ -484,11 +567,16 @@ export function prefillExercise(te, date, type) {
   for (let i = 0; i < rows; i++) sets.push({ id: uid(), reps: '', weight: '' });
 
   const ex = { id: uid(), name: te.name, sets };
-  // On a stack exercise, open on the one you used last time — the chip shows
-  // which, so switching stations is a tap rather than a thing to remember.
-  if (usesStack(te.name)) {
-    const ref = referenceMachine();
-    ex.machineId = lastMachineFor(te.name, date) || (ref ? ref.id : null);
+  // On an exercise with more than one station, open on the one you used last
+  // time — the chip shows which, so switching is a tap rather than a thing to
+  // remember. A remembered station from another family is ignored: that can
+  // only happen if the exercise has been rebound since, and offering a cable
+  // for an incline press would be worse than offering nothing.
+  const group = groupForExercise(te.name);
+  if (group) {
+    const last = getMachine(lastMachineFor(te.name, date));
+    const ref = referenceMachine(group);
+    ex.machineId = (last && machineGroupOf(last) === group ? last.id : null) || (ref ? ref.id : null);
   }
   return ex;
 }
@@ -501,20 +589,47 @@ export function matchesTemplate(session, tpl) {
   return a === b;
 }
 
-/* ---------------- cable stacks ---------------- */
+/* ---------------- stations ---------------- */
 
-/* The gym has three cable stations and their labels don't agree — the same
-   effort reads one number on one and something else on another. Each stack
-   carries a factor converting its readings to the reference stack's scale.
+/* Some exercises are done on more than one thing, and the things disagree.
+   Three cable stacks whose labels don't match. Two preacher curl machines, one
+   marked in kilograms and one not. An incline press you do with dumbbells, or
+   on the machine when the bench is taken.
+
+   A group is one such family: the stations the exercises bound to it can be
+   on. Each station carries a factor converting its readings to its group's
+   reference, so a set logged anywhere lands on one scale — and a group only
+   ever offers its own, so the pushdown is never asked about a bench.
 
    factor null means "not calibrated yet": readings are still logged exactly as
    shown, they just aren't converted, and the UI says so instead of quietly
    implying the chart is comparable. */
+export const DEFAULT_GROUP = 'cable';
+
+export const SEED_MACHINE_GROUPS = [
+  { id: 'cable', name: 'Cables', noun: 'cable',
+    blurb: 'Three stations, three ideas of what a kilogram is.' },
+  { id: 'preacher', name: 'Preacher curl', noun: 'machine',
+    blurb: 'Two machines whose numbers don’t mean the same thing.' },
+  { id: 'incline', name: 'Incline press', noun: 'press',
+    blurb: 'Dumbbells, or the machine when the bench is taken.' }
+];
+
 export const SEED_MACHINES = [
-  { name: 'Cable Main', factor: 1, reference: true },
-  { name: 'Cable Co-Main', factor: null, reference: false },
-  { name: 'Cable 2', factor: null, reference: false },
-  { name: 'Cable 3', factor: null, reference: false }
+  { group: 'cable', name: 'Cable Main', factor: 1, reference: true },
+  { group: 'cable', name: 'Cable Co-Main', factor: null, reference: false },
+  { group: 'cable', name: 'Cable 2', factor: null, reference: false },
+  { group: 'cable', name: 'Cable 3', factor: null, reference: false },
+
+  // The kilogram machine is the reference: every preacher curl in the log so
+  // far was done on it, so taking it as the scale leaves that history correct
+  // without reconverting a single set.
+  { group: 'preacher', name: 'Machine KG', factor: 1, reference: true },
+  { group: 'preacher', name: 'Machine Coco', factor: null, reference: false },
+
+  // Same reasoning — the dumbbells are what has been logged, so they are the scale.
+  { group: 'incline', name: 'Incline Dumbbell Press', factor: 1, reference: true },
+  { group: 'incline', name: 'Machine Incline Press', factor: null, reference: false }
 ];
 
 /* Exercises performed on those stacks.
@@ -524,14 +639,38 @@ export const SEED_MACHINES = [
    you retype the app's spelling to get a feature is a bad trade. An entry
    matches when the exercise has at least one word from each of its groups. */
 export const SEED_STACK_EXERCISES = [
-  { name: 'Triceps Pushdown', match: [['pushdown']] },
-  { name: 'Overhead Triceps Extension', match: [['overhead'], ['extension', 'ext']] },
-  { name: 'Single-Arm Lat Pulldown',
-    match: [['single', 'one', 'unilateral'], ['arm'], ['lat', 'pulldown', 'pull']] }
+  { group: 'cable', name: 'Triceps Pushdown', match: [['pushdown']] },
+  { group: 'cable', name: 'Overhead Triceps Extension', match: [['overhead'], ['extension', 'ext']] },
+  { group: 'cable', name: 'Single-Arm Lat Pulldown',
+    match: [['single', 'one', 'unilateral'], ['arm'], ['lat', 'pulldown', 'pull']] },
+
+  // Preacher is distinctive on its own — nothing else in a log is called that —
+  // so the one word catches every way the curl gets written.
+  { group: 'preacher', name: 'Preacher Curl', match: [['preacher']] },
+
+  // Needs the dumbbell or machine word as well as incline and press, so a
+  // barbell "Incline Bench Press" is left alone: that is a different lift.
+  { group: 'incline', name: 'Incline Dumbbell Press',
+    match: [['incline'], ['dumbbell', 'dumbell', 'db', 'machine'], ['press']] }
 ];
 
 function seedStack() {
-  return SEED_STACK_EXERCISES.map((s) => ({ name: s.name, match: s.match.map((g) => [...g]) }));
+  return SEED_STACK_EXERCISES.map(
+    (s) => ({ group: s.group || DEFAULT_GROUP, name: s.name, match: s.match.map((g) => [...g]) }));
+}
+
+function seedGroups() {
+  return SEED_MACHINE_GROUPS.map((g) => ({ ...g }));
+}
+
+/* Keep whatever groups exist and add any shipped one that is missing, so a
+   backup from before groups gains them and a group you made yourself survives. */
+function mergeGroups(existing) {
+  const out = (Array.isArray(existing) ? existing : []).filter((g) => g && g.id);
+  for (const seed of SEED_MACHINE_GROUPS) {
+    if (!out.some((g) => g.id === seed.id)) out.push({ ...seed });
+  }
+  return out;
 }
 
 /* Words in a name, singularised, plus adjacent pairs joined — so "push down"
@@ -580,38 +719,102 @@ function entryMatches(entry, name) {
   return matchesGroups(name, entry.match && entry.match.length ? entry.match : groupsFromName(entry.name));
 }
 
-/* Is this exercise done on one of the calibrated stacks? */
-export function usesStack(name) {
-  return (state.stackExercises || []).some((e) => entryMatches(e, name));
+function entryGroup(e) {
+  return (e && typeof e === 'object' && e.group) || DEFAULT_GROUP;
 }
 
-/* The list as shown on the Cables screen, in whatever wording it settled on. */
-export function stackExerciseNames() {
-  return (state.stackExercises || []).map((e) => (typeof e === 'string' ? e : e.name));
+/* Which family of stations this exercise asks about — the cables, the preacher
+   machines, the two inclines. null for everything that never asks. */
+export function groupForExercise(name) {
+  const hit = (state.stackExercises || []).find((e) => entryMatches(e, name));
+  return hit ? entryGroup(hit) : null;
 }
 
-export function setUsesStack(name, on) {
+/* The bindings as shown on the stations screen, in whatever wording they
+   settled on. */
+export function stackEntries() {
+  return (state.stackExercises || []).map((e) => (
+    typeof e === 'string'
+      ? { name: e, group: DEFAULT_GROUP }
+      : { name: e.name, group: entryGroup(e) }));
+}
+
+export function setUsesStack(name, on, group) {
   const clean = String(name || '').trim();
   if (!clean) return;
   const list = state.stackExercises || (state.stackExercises = []);
   const i = list.findIndex((e) => entryMatches(e, clean));
-  if (on && i < 0) list.push({ name: clean, match: groupsFromName(clean) });
-  if (!on && i >= 0) list.splice(i, 1);
+
+  if (!on) { if (i >= 0) list.splice(i, 1); saveNow(); return; }
+
+  if (i < 0) {
+    list.push({ group: group || DEFAULT_GROUP, name: clean, match: groupsFromName(clean) });
+  } else if (group) {
+    // Already bound, only to another family — move it rather than leave two
+    // entries fighting over the same wording.
+    const e = list[i];
+    if (typeof e === 'string') list[i] = { group, name: e, match: groupsFromName(e) };
+    else e.group = group;
+  }
   saveNow();
 }
 
-/* Reference first, then the order they were added. */
-export function sortedMachines() {
-  return [...(state.machines || [])].sort(
-    (a, b) => (a.reference ? 0 : 1) - (b.reference ? 0 : 1));
+/* ---------------- groups ---------------- */
+
+export function machineGroups() {
+  return [...(state.machineGroups || [])];
+}
+
+export function getMachineGroup(id) {
+  const list = state.machineGroups || [];
+  return list.find((g) => g.id === (id || DEFAULT_GROUP)) || list[0] || null;
+}
+
+/* What to call one station of this family when asking which you were on. */
+export function groupNoun(id) {
+  const g = getMachineGroup(id);
+  return (g && g.noun) || 'station';
+}
+
+export function upsertMachineGroup(g) {
+  const list = state.machineGroups || (state.machineGroups = []);
+  const i = list.findIndex((x) => x.id === g.id);
+  if (i >= 0) list[i] = g;
+  else list.push(g);
+  saveNow();
+}
+
+/* Removing a family takes its stations and its bindings with it. Sets already
+   logged keep their numbers and simply stop being converted. */
+export function deleteMachineGroup(id) {
+  if (!id || id === DEFAULT_GROUP) return;          // the cables are the fallback
+  state.machineGroups = (state.machineGroups || []).filter((g) => g.id !== id);
+  state.machines = (state.machines || []).filter((m) => machineGroupOf(m) !== id);
+  state.stackExercises = (state.stackExercises || []).filter((e) => entryGroup(e) !== id);
+  saveNow();
+}
+
+export function machineGroupOf(m) {
+  return (m && m.group) || DEFAULT_GROUP;
+}
+
+/* ---------------- stations ---------------- */
+
+/* Reference first, then the order they were added. With a group, only that
+   family's stations; without one, every station there is. */
+export function sortedMachines(group) {
+  return (state.machines || [])
+    .filter((m) => !group || machineGroupOf(m) === group)
+    .sort((a, b) => (a.reference ? 0 : 1) - (b.reference ? 0 : 1));
 }
 
 export function getMachine(id) {
   return (state.machines || []).find((m) => m.id === id) || null;
 }
 
-export function referenceMachine() {
-  const list = state.machines || [];
+/* The station a group's numbers are expressed in. */
+export function referenceMachine(group) {
+  const list = sortedMachines(group);
   return list.find((m) => m.reference) || list[0] || null;
 }
 
@@ -624,7 +827,7 @@ export function upsertMachine(m) {
 
 export function deleteMachine(id) {
   const m = getMachine(id);
-  if (!m || m.reference) return;          // the scale itself can't be removed
+  if (!m || m.reference) return;          // its group's scale can't be removed
   state.machines = state.machines.filter((x) => x.id !== id);
   saveNow();
 }

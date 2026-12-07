@@ -9,8 +9,8 @@ import {
   todayISO, fmtDate, getSession, upsertSession, deleteSession,
   sortedTemplates, getTemplate, upsertTemplate, sessionFromTemplate, prefillExercise,
   matchesTemplate, lastPerformance, allExerciseNames, rememberExercise,
-  usesStack, getMachine, sortedMachines, referenceMachine, isCalibrated,
-  machineFactor, lastMachineFor, stepFor
+  groupForExercise, groupNoun, getMachine, sortedMachines, referenceMachine,
+  isCalibrated, machineFactor, lastMachineFor, stepFor
 } from './store.js';
 import { esc, icon, toast, openSheet, closeSheet, pickSheet, confirmSheet, fmtNum } from './ui.js';
 import { go, back } from './app.js';
@@ -218,6 +218,7 @@ export function renderEditor(view, sessionId, params) {
         <div class="ex-rows">
           ${ex.sets.map((set, j) => setRow(set, i, j, u)).join('')}
         </div>
+        <button class="add-set" data-add-set="${i}">${icon('plus')} Add a set</button>
       </div>`;
   }
 
@@ -255,16 +256,18 @@ export function renderEditor(view, sessionId, params) {
 
   function machineName(id) {
     const m = getMachine(id);
-    return m ? m.name : 'Unknown cable';
+    return m ? m.name : 'Unknown station';
   }
 
-  /* Which stack you're on. Only shown for the exercises that run on one, so
-     dumbbell and barbell work never asks you anything. */
+  /* Which station you're on. Only shown for the exercises that have more than
+     one — and it only ever offers that exercise's own family, so the preacher
+     curl asks about its two machines and never about a cable. */
   function machineChip(ex, i, locked) {
-    if (!usesStack(ex.name)) return '';
+    const group = groupForExercise(ex.name);
+    if (!group) return '';
     const m = ex.machineId ? getMachine(ex.machineId) : null;
     const warn = m && !isCalibrated(m) ? ' uncal' : '';
-    const label = m ? esc(m.name) : 'Which cable?';
+    const label = m ? esc(m.name) : `Which ${esc(groupNoun(group))}?`;
 
     if (locked) return `<div class="ex-gear"><span class="gear-chip on${warn}">${label}</span></div>`;
 
@@ -296,9 +299,10 @@ export function renderEditor(view, sessionId, params) {
     const cardio = s.type === 'cardio';
     const ua = u.a.toLowerCase(), ub = u.b.toLowerCase();
 
-    // One row per set, numbered like the form it replaces, so a locked card
-    // still reads top to bottom in the order you entered it.
-    const done = ex.sets.map((set, j) => {
+    // One row per set you actually filled in, in the order you entered them.
+    // The blank rows are still there underneath — locking is a view, not an
+    // edit — so unlocking gives you the form back exactly as you left it.
+    const done = ex.sets.filter(entered).map((set, j) => {
       const val = cardio
         ? `<b>${fmtNum(set.reps)}</b> ${ua}${num(set.weight) ? ` · <b>${fmtNum(set.weight)}</b> ${ub}` : ''}`
         : `<b>${num(set.reps)}</b> × <b>${fmtNum(set.weight)}</b>${ub}`;
@@ -392,18 +396,29 @@ export function renderEditor(view, sessionId, params) {
 
     view.querySelectorAll('[data-machine]').forEach((b) => b.addEventListener('click', async () => {
       const i = +b.dataset.machine;
+      const ex = s.exercises[i];
+      const group = groupForExercise(ex.name);
+      const ref = referenceMachine(group);
       const picked = await pickSheet({
-        title: `${s.exercises[i].name} — which cable?`,
-        options: sortedMachines().map((m) => ({
+        title: `${ex.name} — which ${groupNoun(group)}?`,
+        options: sortedMachines(group).map((m) => ({
           label: m.name,
           sub: m.reference ? 'Reference · everything converts to this'
-             : isCalibrated(m) ? `Counts as ${fmtNum(m.factor * 100, 0)}% of ${referenceMachine().name}`
+             : isCalibrated(m) ? `Counts as ${fmtNum(m.factor * 100, 0)}% of ${ref ? ref.name : 'the reference'}`
              : 'Not calibrated yet — counts 1:1',
           value: m.id
         }))
       });
       if (!picked) return;
-      s.exercises[i].machineId = picked;
+      ex.machineId = picked;
+      touch(); paint();
+    }));
+
+    // One row more than last time called for. The rows an exercise opens with
+    // come from what you did before, which is usually right and sometimes one
+    // short — and after this the editor is never a dead end.
+    view.querySelectorAll('[data-add-set]').forEach((b) => b.addEventListener('click', () => {
+      s.exercises[+b.dataset.addSet].sets.push({ id: uid(), reps: '', weight: '' });
       touch(); paint();
     }));
 
@@ -413,9 +428,10 @@ export function renderEditor(view, sessionId, params) {
         ex.locked = false;
       } else {
         if (!started(ex)) return;
-        // Locking commits what you actually did: rows you never filled in are
-        // dropped now rather than silently at save, so the card matches the record.
-        ex.sets = ex.sets.filter(entered);
+        // Locking used to delete the rows you hadn't filled in. Lock after one
+        // set and the second was gone for good, with no way to add it back —
+        // so it only hides them now. Empty rows are dropped at save, where it
+        // costs nothing, instead of here, where it cost you the set.
         ex.locked = true;
       }
       touch(); paint();
